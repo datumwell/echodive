@@ -50,7 +50,7 @@ struct Changes {
     mutating func accept(_ lines: [String]) -> [String] {
         let edgeNoise = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "•·●◦▪︎"))
         let lines = lines.map { $0.trimmingCharacters(in: edgeNoise) }
-            .filter { $0.contains { $0.isLetter || $0.isNumber } }
+            .filter { $0.contains { $0.isNumber } || $0.contains { $0.isLetter } && ($0.count > 1 || !$0.allSatisfy { $0.isASCII }) }
         let keys = lines.map(key)
         defer { previous = keys }
         if previous == nil {
@@ -161,6 +161,17 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
             for (i, step) in steps.enumerated() {
                 if history.accept(step.0) != step.1 { throw Failure("Test failed at step \(i)") }
             }
+            var screens = DisplayChanges()
+            let mirror: [CGWindowID: [String]] = [1: ["old"], 2: ["T"]]
+            let updated: [CGWindowID: [String]] = [1: ["old", "新的回答"], 2: ["T"]]
+            guard screens.accept([1: ["old"]], waiting: true).isEmpty,
+                  screens.accept(mirror, waiting: false).isEmpty,
+                  screens.accept(updated, waiting: false).isEmpty,
+                  screens.accept(updated, waiting: false) == ["新的回答"],
+                  screens.accept([2: ["新的回答"]], waiting: false).isEmpty,
+                  screens.accept([2: ["新的回答"]], waiting: false).isEmpty,
+                  Language.english.resolved(for: "新的回答") == .chinese else { throw Failure("Multi-display regression") }
+            log("Multi-display and Mandarin fallback checks passed")
             for language in Language.allCases where language != .automatic {
                 guard Language.automatic.resolved(for: language.sample) == language else { throw Failure("Detection: \(language)") }
                 let pair = Timbre.allCases.compactMap { language.voice(for: language.sample, timbre: $0) }
@@ -197,34 +208,73 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
 }
 #endif
 
-@MainActor func observeSkydive(duration: Double, debug: Bool, language: Language = .automatic, status: (String) -> Void,
-                    onReply: (String) throws -> Bool) async throws {
+@MainActor final class Overlay {
+    let frames = Frames()
+    let stream: SCStream
+    var generation = -1
+    var lines: [String] = []
+
+    init(_ window: SCWindow) throws {
+        let cfg = SCStreamConfiguration()
+        cfg.width = Int(window.frame.width)
+        cfg.height = Int(window.frame.height)
+        cfg.showsCursor = false
+        cfg.ignoreShadowsSingleWindow = true
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 5)
+        stream = SCStream(filter: SCContentFilter(desktopIndependentWindow: window),
+                          configuration: cfg, delegate: frames)
+        try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: DispatchQueue(label: "skydive.frames"))
+    }
+
+    func current(_ language: Language) throws -> [String]? {
+        let (image, version) = try frames.latest()
+        guard let image else { return nil }
+        if generation != version {
+            lines = try readText(image, language: language)
+            generation = version
+        }
+        return lines
+    }
+}
+
+// Keep one baseline across all screens. A new overlay can appear after the user
+// submits a prompt, so its first frame after startup may already be the answer.
+struct DisplayChanges {
+    private var changes = Changes()
+    private var ready = false
+
+    mutating func accept(_ lines: [CGWindowID: [String]], waiting: Bool) -> [String] {
+        guard !lines.isEmpty, ready || !waiting else { return [] }
+        ready = true
+        return changes.accept(lines.keys.sorted().flatMap { lines[$0] ?? [] })
+    }
+}
+
+@MainActor func observeSkydive(duration: Double, debug: Bool, language: Language = .automatic,
+                              status: (String) -> Void, onReply: (String) throws -> Bool) async throws {
     guard CGPreflightScreenCaptureAccess() else { throw Failure("Screen Recording permission required") }
     let axEnabled = AXIsProcessTrusted()
-    if !axEnabled { status("AX unavailable. OCR only.") }
     let start = Date()
     func stamp() -> String { String(format: "%.2fs", Date().timeIntervalSince(start)) }
-    var changes = Changes()
-    var previous: [String]?
+    var changes = DisplayChanges()
     var previousStatus: Bool?
-    var captured = false
-    var stream: SCStream?
-    var currentID: CGWindowID?
+    var overlays: [CGWindowID: Overlay] = [:]
+    var previous: [CGWindowID: [String]] = [:]
     var refresh = Date.distantPast
-    var frames = Frames()
-    var attempts = 0
-    var generation = -1
-    var cached = [String]()
     var ax: AXUIElement?
+    var activeCount = 0
+    var captured = false
+    var failures: [CGWindowID: Int] = [:]
     defer {
-        if let stream { Task { try? await stream.stopCapture() } }
+        for overlay in overlays.values { Task { try? await overlay.stream.stopCapture() } }
     }
+
     while Date().timeIntervalSince(start) < duration {
         try Task.checkCancellation()
-        if stream == nil || Date().timeIntervalSince(refresh) >= 1 {
-            refresh = Date()
+        if Date().timeIntervalSince(refresh) >= 1 {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            let candidates = content.windows.filter { window in
+            refresh = Date()
+            let windows = content.windows.filter { window in
                 window.owningApplication?.bundleIdentifier == "com.openai.sky.dive" &&
                 (window.title ?? "").isEmpty &&
                 content.displays.contains { display in
@@ -232,89 +282,62 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
                     abs(window.frame.height - display.frame.height) < 3
                 }
             }
-            let launcher = content.windows.first {
-                $0.owningApplication?.bundleIdentifier == "com.openai.sky.dive" && $0.title == "Skydive Launcher"
+            let ids = Set(windows.map(\.windowID))
+            for id in Set(overlays.keys).subtracting(ids) {
+                if let old = overlays.removeValue(forKey: id) { try? await old.stream.stopCapture() }
+                previous[id] = nil
+                failures[id] = nil
             }
-            let active = candidates.filter { w in
-                guard let r = launcher?.frame else { return candidates.count == 1 }
-                return w.frame.contains(CGPoint(x: r.midX, y: r.midY))
+            if windows.isEmpty {
+                if activeCount > 0 { status("Waiting for Skydive") }
+                activeCount = 0
+                ax = nil
             }
-            guard active.count == 1, let w = active.first, let owner = w.owningApplication else {
-                if let old = stream {
-                    try? await old.stopCapture()
-                    stream = nil
-                    status("Waiting for Skydive")
+            for window in windows where overlays[window.windowID] == nil {
+                let id = window.windowID
+                do {
+                    let overlay = try Overlay(window)
+                    try await overlay.stream.startCapture()
+                    overlays[id] = overlay
+                    if axEnabled, let app = window.owningApplication {
+                        ax = AXUIElementCreateApplication(app.processID)
+                    }
+                    if debug { status("\(stamp()) overlay \(id)") }
+                } catch {
+                    failures[id, default: 0] += 1
+                    if failures[id, default: 0] >= 4 { throw error }
+                    status("Reconnecting")
                 }
-                try await Task.sleep(for: .milliseconds(500))
-                continue
             }
-            if stream != nil && currentID == w.windowID { continue }
-            if let old = stream { try? await old.stopCapture() }
-            stream = nil
-            if currentID != w.windowID {
-                // An existing overlay on another screen may contain unrelated old replies.
-                changes = Changes()
-                previous = nil
-                currentID = w.windowID
-            }
-            generation = -1
-            frames = Frames()
-            let cfg = SCStreamConfiguration()
-            cfg.width = Int(w.frame.width)
-            cfg.height = Int(w.frame.height)
-            cfg.showsCursor = false
-            cfg.ignoreShadowsSingleWindow = true
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 5)
-            let source = SCStream(filter: SCContentFilter(desktopIndependentWindow: w),
-                                  configuration: cfg, delegate: frames)
-            try source.addStreamOutput(frames, type: .screen, sampleHandlerQueue: DispatchQueue(label: "skydive.frames"))
-            do {
-                try await source.startCapture()
-            } catch {
-                attempts += 1
-                if attempts >= 4 { throw error }
-                status("Reconnecting")
-                frames = Frames()
-                try await Task.sleep(for: .milliseconds(600))
-                continue
-            }
-            stream = source
-            ax = axEnabled ? AXUIElementCreateApplication(owner.processID) : nil
-            status("\(stamp()) overlay \(w.windowID) \(cfg.width)x\(cfg.height)")
         }
         if let ax {
             let busy = (attribute(ax, "AXWindows") as? [AXUIElement] ?? []).contains { working($0) }
             if busy != previousStatus { status("\(stamp()) AX Working=\(busy)"); previousStatus = busy }
         }
-        let image: CGImage?
-        let version: Int
-        do {
-            (image, version) = try frames.latest()
-        } catch {
-            attempts += 1
-            if attempts >= 4 { throw error }
-            status("Reconnecting")
-            stream = nil
-            frames = Frames()
-            generation = -1
-            try await Task.sleep(for: .milliseconds(500))
-            continue
+        var lines: [CGWindowID: [String]] = [:]
+        for (id, overlay) in overlays {
+            do {
+                if let current = try overlay.current(language) {
+                    failures[id] = nil
+                    if debug && previous[id] != current { status("\(stamp()) OCR \(id) \(current)") }
+                    lines[id] = current
+                }
+            } catch {
+                failures[id, default: 0] += 1
+                if failures[id, default: 0] >= 4 { throw error }
+                overlays[id] = nil
+                try? await overlay.stream.stopCapture()
+                activeCount = 0
+                status("Reconnecting")
+            }
         }
-        guard let image else {
-            try await Task.sleep(for: .milliseconds(100))
-            continue
+        if !lines.isEmpty && activeCount != lines.count {
+            activeCount = lines.count
+            captured = true
+            status("Listening · \(activeCount) overlay\(activeCount == 1 ? "" : "s")")
         }
-        if version != generation {
-            attempts = 0
-            cached = try readText(image, language: language)
-            generation = version
-        }
-        let lines = cached
-        captured = true
-        if previous == nil { status("\(stamp()) baseline \(lines.count) lines") }
-        if debug, previous != lines { status("\(stamp()) OCR \(lines)") }
         previous = lines
-        let added = changes.accept(lines)
+        let added = changes.accept(lines, waiting: lines.count < overlays.count && Date().timeIntervalSince(start) < 2)
         if !added.isEmpty {
             let message = added.joined(separator: " ")
             try Task.checkCancellation()

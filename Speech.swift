@@ -39,12 +39,13 @@ enum Language: String, CaseIterable {
         switch self {
         case .automatic: return ["zh-Hans", "en-US", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES"]
         case .chinese: return ["zh-Hans", "en-US"]
-        case .english: return ["en-US"]
+        case .english: return ["zh-Hans", "en-US"]
         default: return [rawValue, "en-US"]
         }
     }
 
     func resolved(for text: String) -> Language {
+        if self == .english, text.range(of: "[一-鿿]", options: .regularExpression) != nil { return .chinese }
         guard self == .automatic else { return self }
         if text.range(of: "[ぁ-ヿ]", options: .regularExpression) != nil { return .japanese }
         if text.range(of: "[가-힣]", options: .regularExpression) != nil { return .korean }
