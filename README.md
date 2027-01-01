@@ -30,7 +30,7 @@ Closing the controls leaves the menu bar app running. Choose **Quit EchoDive** t
 
 ## Languages and voices
 
-English (US) is the default. Choose Mandarin, Japanese, Korean, French, German, Spanish, or Auto from the Language menu. This changes OCR and pronunciation. Ask Skydive for a reply in the desired language if you need a translation.
+English (US) is the default. English mode also recognizes Chinese text and switches to Mandarin when it finds Han characters. Choose Mandarin, Japanese, Korean, French, German, Spanish, or Auto from the Language menu. This changes OCR and pronunciation. Ask Skydive for a reply in the desired language if you need a translation.
 
 Choose Female or Male, then select a named installed voice or **Best available**. EchoDive prefers higher-quality voices and saves preferences locally. In Auto mode the speaker picker uses the Mandarin preview. Switch to a specific language to choose its speaker. Short or mixed-language replies can confuse detection.
 
@@ -38,16 +38,16 @@ On macOS 26, go to **System Settings → Accessibility → Read & Speak → Syst
 
 ## Privacy and limits
 
-- Screen Recording is a broad macOS permission. EchoDive filters for a single untitled, display-sized window belonging to `com.openai.sky.dive`. It uses the launcher location to select a display. The app does not capture your microphone, upload content, or save screenshots. The optional Accessibility check only reports the Working state.
+- Screen Recording is a broad macOS permission. EchoDive captures only untitled, display-sized overlay windows belonging to `com.openai.sky.dive`. It listens to them in parallel because a reply can appear on a different display from the input box. **Listening · 2 overlays** means both are connected. The app does not capture your microphone, upload content, or save screenshots. The optional Accessibility check only reports the Working state.
 - Replies may be sensitive. Use headphones to keep them private and reduce the chance that Skydive hears itself. Check important actions on screen.
 - OCR can miss brief bubbles, misread text, or speak unrelated labels drawn on the overlay. Clicking, drawing, or silently finishing a task may produce no speech. There is no task-success signal.
-- EchoDive compares normalized lines across two observations. An unchanged frame can count twice. Repeated identical lines on the same overlay are suppressed. Switching language or display rebuilds the baseline and can skip an in-flight reply.
+- EchoDive compares normalized lines across two observations. An unchanged frame can count twice. Repeated identical lines are suppressed across displays until you pause or change language. Single ASCII letters are ignored to avoid speaking cursor markers. Switching language rebuilds the baseline and can skip an in-flight reply.
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
-| Preview works but replies are silent | Verify the app’s recording permission and wait for the listening status. Ask for a fresh text bubble. |
+| Preview works but replies are silent | Check the overlay count. Ask for a new text bubble. If **Reply received** appears, try **Replay last** and check your Mac’s selected audio output. |
 | macOS still shows permission after a rebuild | Local ad hoc signatures change. Quit the old app, refresh the EchoDive entry in privacy settings and reopen the current build. |
 | Wrong language or robotic speech | Match the language to the actual reply, download a higher-quality system voice and use Preview. |
 | Waiting for Skydive | Open its composer on the display where replies appear. Hide and reopen the composer if needed. |

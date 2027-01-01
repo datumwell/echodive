@@ -27,6 +27,7 @@ import AVFoundation
     private var panel: NSWindow?
     private var language = Language(rawValue: UserDefaults.standard.string(forKey: "language") ?? "") ?? .english
     private var timbre = Timbre(rawValue: UserDefaults.standard.string(forKey: "timbre") ?? "") ?? .female
+    private var listening = "Listening"
     private var last = ""
     private var token = 0
 
@@ -191,7 +192,7 @@ import AVFoundation
             panelToggle.action = #selector(switchMode)
             stack.addArrangedSubview(NSStackView(views: [panelToggle, button("Replay last", #selector(replay)),
                                                        button("Stop speaking", #selector(silence))]))
-            let note = NSTextField(labelWithString: "Choose a language that matches the reply text.")
+            let note = NSTextField(labelWithString: "English mode also reads Chinese replies in Mandarin.")
             note.textColor = .secondaryLabelColor
             note.font = .systemFont(ofSize: 12)
             stack.addArrangedSubview(note)
@@ -237,14 +238,14 @@ import AVFoundation
             do {
                 try await observeSkydive(duration: .infinity, debug: false, language: language, status: { [weak self] detail in
                     guard let self, self.token == run else { return }
-                    if detail.contains("baseline") { self.show("Listening for Skydive replies") }
+                    if detail.hasPrefix("Listening") { self.listening = detail; self.show(detail) }
                     if detail == "Reconnecting" { self.show("Reconnecting…") }
                     if detail == "Waiting for Skydive" { self.show("Waiting for Skydive…") }
                     if detail.contains(" overlay ") { self.show("Connected to Skydive") }
                 }, onReply: { [weak self] message in
                     guard let self, self.token == run else { return false }
                     self.last = message
-                    self.show("Listening for Skydive replies")
+                    self.show(self.listening + " · Reply received")
                     self.speak(message)
                     return true
                 })
